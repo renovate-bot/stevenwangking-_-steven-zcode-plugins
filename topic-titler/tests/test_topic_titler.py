@@ -310,5 +310,148 @@ class LockUnlockTest(Sandbox):
         self.assertEqual(self.task_row("s1")[0], TITLE)
 
 
+class OfficialSyncTest(Sandbox):
+    """B3：经官方通道（agent 调 RenameSession）即时刷新标题的请求生命周期。"""
+
+    def make_ready(self, db_title=TITLE, db_source="generated", state_extra=None):
+        self.make_session_db([("s1", db_title, db_source)])
+        self.make_tasks_db("s1", db_title, source="custom", overridden=1)
+        state = {"last_seen_title": db_title, "last_user_msg_id": "msg_s1"}
+        state.update(state_extra or {})
+        self.write_state("s1", **state)
+
+    def run_early(self):
+        out = io.StringIO()
+        with mock.patch.object(t.sys, "stdin", io.StringIO(json.dumps(
+                {"hook_event_name": "UserPromptSubmit", "session_id": "s1"}))), \
+                contextlib.redirect_stdout(out):
+            rc = t.cmd_early()
+        return rc, out.getvalue()
+
+    def read_state(self):
+        return json.loads((self.data / "threads" / "s1.json").read_text())
+
+    def test_rename_records_pending_official_title(self):
+        self.make_session_db([("s1", "旧标题", "generated")])
+        rename = ({"action": "rename", "title": TITLE, "reason": "换主线"},
+                  {"prompt_tokens": 1, "completion_tokens": 1})
+        with mock.patch.object(t, "call_model", return_value=rename):
+            result = t.process_session("s1", t.load_config(), apply=True)
+        self.assertEqual(result["status"], "renamed")
+        state = self.read_state()
+        self.assertEqual(state["pending_official_title"], TITLE)
+        self.assertEqual(state["last_plugin_title"], TITLE)
+        self.assertEqual(state["pending_official_tries"], 0)
+
+    def test_early_injects_rename_instruction_when_pending(self):
+        self.make_ready(state_extra={"pending_official_title": TITLE,
+                                     "last_plugin_title": TITLE,
+                                     "pending_official_tries": 0})
+        rc, out = self.run_early()
+        self.assertEqual(rc, 0)
+        self.assertTrue(out.strip(), "应输出注入 JSON")
+        payload = json.loads(out)
+        self.assertIn(TITLE, payload["additionalContext"])
+        self.assertIn("RenameSession", payload["additionalContext"])
+        state = self.read_state()
+        self.assertEqual(state["pending_official_tries"], 1)
+        self.assertEqual(state["pending_official_title"], TITLE)
+
+    def test_early_gives_up_after_three_tries(self):
+        self.make_ready(state_extra={"pending_official_title": TITLE,
+                                     "pending_official_tries": 3})
+        rc, out = self.run_early()
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.strip(), "")
+        self.assertNotIn("pending_official_title", self.read_state())
+
+    def test_early_closes_request_once_official_rename_applied(self):
+        self.make_ready(db_title=TITLE, db_source="custom",
+                        state_extra={"pending_official_title": TITLE,
+                                     "last_plugin_title": TITLE})
+        rc, out = self.run_early()
+        self.assertEqual(out.strip(), "")
+        state = self.read_state()
+        self.assertNotIn("pending_official_title", state)
+        self.assertNotIn("last_plugin_title", state)
+
+    def test_early_cancels_request_on_title_drift(self):
+        self.make_ready(db_title="别的标题", db_source="generated",
+                        state_extra={"pending_official_title": TITLE,
+                                     "last_plugin_title": TITLE})
+        rc, out = self.run_early()
+        self.assertEqual(out.strip(), "")
+        self.assertNotIn("pending_official_title", self.read_state())
+
+    def test_official_sync_disabled_injects_nothing(self):
+        self.make_ready(state_extra={"pending_official_title": TITLE})
+        config = dict(t.load_config(), official_sync=False)
+        with mock.patch.object(t, "load_config", return_value=config):
+            rc, out = self.run_early()
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.strip(), "")
+
+    def test_plugin_owned_custom_title_is_not_locked(self):
+        self.make_session_db([("s1", TITLE, "custom")])
+        self.make_tasks_db("s1", TITLE, source="custom", overridden=1)
+        self.write_state("s1", last_seen_title="旧基线", last_user_msg_id="msg_s1",
+                         pending_official_title=TITLE, last_plugin_title=TITLE)
+        with mock.patch.object(t, "call_model", return_value=ProcessSessionTest.KEEP):
+            result = t.process_session("s1", t.load_config(), apply=True)
+        self.assertEqual(result["status"], "kept")
+        state = self.read_state()
+        self.assertFalse(state.get("locked"))
+        self.assertEqual(state["last_seen_title"], TITLE)
+        self.assertNotIn("last_plugin_title", state)
+        self.assertNotIn("pending_official_title", state)
+
+    def test_foreign_custom_title_locks_and_cancels_pending(self):
+        self.make_session_db([("s1", "用户改名", "custom")])
+        self.make_tasks_db("s1", "用户改名", source="custom", overridden=1)
+        self.write_state("s1", last_seen_title=TITLE, last_user_msg_id="msg_s1",
+                         pending_official_title=TITLE, last_plugin_title=TITLE)
+        with mock.patch.object(t, "call_model", side_effect=AssertionError("不应调用模型")):
+            result = t.process_session("s1", t.load_config(), apply=True)
+        self.assertEqual(result["status"], "manual_title")
+        state = self.read_state()
+        self.assertTrue(state["locked"])
+        self.assertNotIn("pending_official_title", state)
+        self.assertNotIn("last_plugin_title", state)
+
+    def test_unlock_clears_pending_request(self):
+        self.make_session_db([("s1", TITLE, "generated")])
+        self.write_state("s1", locked=True, lock_reason="用户设置",
+                         last_seen_title=TITLE, pending_official_title=TITLE,
+                         last_plugin_title=TITLE, pending_official_tries=1)
+        with contextlib.redirect_stdout(io.StringIO()):
+            t.cmd_lock_unlock(argparse.Namespace(session="s1", cwd=None), lock=False)
+        state = self.read_state()
+        self.assertFalse(state["locked"])
+        self.assertNotIn("pending_official_title", state)
+        self.assertNotIn("last_plugin_title", state)
+
+    def test_worker_write_does_not_clobber_concurrent_updates(self):
+        # 实测竞态：Stop worker 调模型期间钩子进程写入了 tries，整文件覆盖会把它丢掉。
+        real_read = t.read_json
+        raced = {"done": False}
+
+        def read_then_race(path, default=None):
+            value = real_read(path, default)
+            if not raced["done"] and str(path).endswith("s1.json"):
+                raced["done"] = True
+                t.atomic_json(Path(path), {**value, "pending_official_tries": 2})
+            return value
+
+        self.make_session_db([("s1", TITLE, "generated")])
+        self.make_tasks_db("s1", TITLE, source="custom", overridden=1)
+        self.write_state("s1", last_seen_title=TITLE, last_user_msg_id="msg_s1",
+                         pending_official_title=TITLE, last_plugin_title=TITLE,
+                         pending_official_tries=1)
+        with mock.patch.object(t, "read_json", side_effect=read_then_race), \
+                mock.patch.object(t, "call_model", return_value=ProcessSessionTest.KEEP):
+            t.process_session("s1", t.load_config(), apply=True)
+        self.assertEqual(self.read_state()["pending_official_tries"], 2)
+
+
 if __name__ == "__main__":
     unittest.main()

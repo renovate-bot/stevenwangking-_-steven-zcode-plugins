@@ -47,6 +47,7 @@ DEFAULTS = {
     "max_context_chars": 12000,
     "timeout_seconds": 60,
     "worker_settle_seconds": 2.0,
+    "official_sync": True,  # 标题变更后经官方通道（agent 调 RenameSession）请求即时刷新
 }
 EMOJI = ("🎬", "🧩", "🔎", "📝", "📅", "🎨", "⚙️", "💬")
 POLICY_VERSION = 2
@@ -55,6 +56,17 @@ LOG_ROTATE_BYTES = 256 * 1024
 RETRYABLE_STATUS = frozenset((429, 500, 502, 503, 504))  # 命名模型瞬时故障：限流与服务端错误
 RETRY_DELAYS = (1.0, 3.0)  # 重试退避间隔（秒）
 USAGE_PATH = DATA_DIR / "logs" / "usage.json"
+# 官方通道同步：直写不发事件、显示层无法即时刷新，唯一能立即更新全部表面的通道是
+# agent 调 RenameSession 工具（写 custom 并发事件）。钩子在 UserPromptSubmit 注入指令
+# 让 agent 执行；Stop 续跑（continue+reason）因 worker 异步出候选（5~30 秒）超出钩子
+# 10 秒预算，不可用于当轮改名。
+OFFICIAL_SYNC_MAX_TRIES = 3  # 指令注入次数上限，超过即放弃（直写兜底已生效）
+OFFICIAL_SYNC_INSTRUCTION = (
+    "这是话题自动命名插件的内部同步请求，与对话内容无关。"
+    "RenameSession 是延迟加载工具：请先用 ToolSearch 查询「select:RenameSession」加载它，"
+    "然后立即调用 RenameSession 把当前会话标题改为「{title}」。"
+    "除这两步外不要执行任何其他操作，不要向用户输出任何相关说明。"
+)
 
 
 # ---------------------------------------------------------------- 基础工具
@@ -81,6 +93,19 @@ def atomic_json(path: Path, value) -> None:
     finally:
         if os.path.exists(filename):
             os.unlink(filename)
+
+
+def save_state_merged(session_id: str, state: dict, managed: list) -> None:
+    """worker 落盘 state 以磁盘最新为底、只覆盖 managed 列出的键。
+
+    worker 调模型期间（数秒到数十秒）钩子进程可能并发写同一 state 文件
+    （如官方通道同步计数 tries），整文件覆盖会把并发更新丢掉。"""
+    try:
+        merged = read_json(state_path(session_id))
+    except Exception:
+        merged = {}
+    merged.update({key: state[key] for key in managed if key in state})
+    atomic_json(state_path(session_id), merged)
 
 
 def audit(session_id: str, result: dict) -> None:
@@ -525,11 +550,26 @@ def process_session(session_id: str, config: dict, apply: bool) -> dict:
         # 基线为空（首次接手）同样适用，否则会覆盖插件介入前就已存在的自定义标题。
         if (
             session_row["title_source"] == "custom"
+            and state.get("last_plugin_title") == session_row["title"]
+        ):
+            # 官方通道按插件请求改的名：视为插件所有，接受为基线并继续维护。
+            state["last_seen_title"] = session_row["title"]
+            state.pop("last_plugin_title", None)
+            state.pop("pending_official_title", None)
+            state.pop("pending_official_tries", None)
+            if apply:
+                atomic_json(state_path(session_id), state)
+        elif (
+            session_row["title_source"] == "custom"
             and state["last_seen_title"] != session_row["title"]
         ):
             if apply:
                 state.update(locked=True, lock_reason="检测到自定义标题",
                              last_seen_title=session_row["title"])
+                # 用户的改名让任何待同步请求作废。
+                state.pop("pending_official_title", None)
+                state.pop("pending_official_tries", None)
+                state.pop("last_plugin_title", None)
                 atomic_json(state_path(session_id), state)
             return {"status": "manual_title", "title": session_row["title"]}
         # 宿主或本插件外的 generated 标题变化 → 接受为新基线。
@@ -599,6 +639,7 @@ def process_session(session_id: str, config: dict, apply: bool) -> dict:
 
         state.update(last_seen_title=session_row["title"], last_user_msg_id=last_user_msg_id,
                      updated_at=int(time.time()), policy_version=POLICY_VERSION)
+        pending_decided = False
         if candidate["action"] == "rename" and candidate["title"] != session_row["title"]:
             try:
                 rename_session_row(con, session_id, candidate["title"], last_user_msg_id)
@@ -608,12 +649,23 @@ def process_session(session_id: str, config: dict, apply: bool) -> dict:
             if not verified or verified["title"] != candidate["title"]:
                 return {"status": "verify_failed", "title": verified["title"] if verified else None}
             state["last_seen_title"] = candidate["title"]
+            if config.get("official_sync") and is_wellformed_title(candidate["title"]):
+                # 记录待官方通道同步的标题：下一条消息开始时注入指令，让 agent 调
+                # RenameSession 即时刷新桌面显示；直写兜底已生效，请求失败无损。
+                state["pending_official_title"] = candidate["title"]
+                state["last_plugin_title"] = candidate["title"]
+                state["pending_official_tries"] = 0
+                pending_decided = True
             result.update(status="renamed", title=candidate["title"], verification="db_metadata")
         else:
             result["status"] = "kept"
             ensure_task_index(session_id, session_row["title"], session_row["title_source"])
         state["last_fingerprint"] = fp
-        atomic_json(state_path(session_id), state)
+        # keep 轮不覆盖 pending 相关键（磁盘为准）；rename 轮的 pending 是本轮新决策，纳入覆盖。
+        managed = ["last_seen_title", "last_user_msg_id", "updated_at", "policy_version", "last_fingerprint"]
+        if pending_decided:
+            managed += ["pending_official_title", "last_plugin_title", "pending_official_tries"]
+        save_state_merged(session_id, state, managed)
         audit(session_id, result)
         return result
 
@@ -660,6 +712,53 @@ def early_tracked(session_id: str) -> bool:
     return bool(state.get("locked") or state.get("last_seen_title"))
 
 
+def official_sync_context(session_id: str, config: dict) -> Optional[str]:
+    """有待官方通道同步的标题时返回给 agent 的注入指令，并维护请求生命周期。
+
+    以下情况返回 None 并清理请求：官方通道已按请求改名（custom 且标题一致）、
+    标题已被他人改动、或注入次数用尽。每注入一次计一次尝试。"""
+    try:
+        state = read_json(state_path(session_id))
+    except Exception:
+        return None
+    pending = state.get("pending_official_title")
+    if not pending:
+        return None
+
+    def cancel() -> None:
+        for key in ("pending_official_title", "pending_official_tries", "last_plugin_title"):
+            state.pop(key, None)
+        atomic_json(state_path(session_id), state)
+
+    try:
+        with db_connect() as con:
+            row = read_session_row(con, session_id)
+    except Exception:
+        return None
+    if row is None or row["deleted"]:
+        return None
+    if row["title"] != pending:
+        # 标题已被他人改动（如用户手动改名、宿主运行时回写），请求作废。
+        cancel()
+        return None
+    if row["title_source"] == "custom":
+        # 官方通道已按请求改名：请求闭环，所有权跟踪同时解除。
+        cancel()
+        return None
+    tries = int(state.get("pending_official_tries") or 0)
+    if tries >= OFFICIAL_SYNC_MAX_TRIES:
+        cancel()
+        return None
+    state["pending_official_tries"] = tries + 1
+    atomic_json(state_path(session_id), state)
+    try:
+        audit(session_id, {"status": "official_sync_requested",
+                           "title": pending, "tries": tries + 1})
+    except Exception:
+        pass
+    return OFFICIAL_SYNC_INSTRUCTION.format(title=pending)
+
+
 def cmd_early() -> int:
     if os.environ.get("TOPIC_TITLER_WORKER") == "1":
         return 0
@@ -675,9 +774,17 @@ def cmd_early() -> int:
         return 0
     try:
         config = load_config()
-        if not config["enabled"] or not config.get("early_title"):
+        if not config["enabled"]:
             return 0
     except Exception:
+        return 0
+    # 有待同步请求时注入指令，让 agent 经官方通道改名（下一条消息开始即全表面刷新）。
+    if config.get("official_sync"):
+        instruction = official_sync_context(session_id, config)
+        if instruction:
+            print(json.dumps({"additionalContext": instruction}, ensure_ascii=False))
+            return 0
+    if not config.get("early_title"):
         return 0
     # 初版标题只起一次；钩子内联执行，已跟踪的会话不再为每条消息派生 worker。
     if early_tracked(session_id):
@@ -711,9 +818,12 @@ def process_early(session_id: str, config: dict, apply: bool) -> dict:
         session_row = read_session_row(con, session_id)
         if session_row is None or session_row["deleted"]:
             return {"status": "not_found"}
-        if session_row["title_source"] == "custom":
-            return {"status": "manual_title"}
         state = read_json(state_path(session_id))
+        if (
+            session_row["title_source"] == "custom"
+            and state.get("last_plugin_title") != session_row["title"]
+        ):
+            return {"status": "manual_title"}
         if early_tracked(session_id):
             return {"status": "already_tracked"}
         turns = read_history(con, session_id)
@@ -766,7 +876,14 @@ def process_early(session_id: str, config: dict, apply: bool) -> dict:
             return {"status": "verify_failed"}
         state.update(last_seen_title=candidate["title"], last_user_msg_id=first["msg_ids"][0],
                      updated_at=int(time.time()), policy_version=POLICY_VERSION)
-        atomic_json(state_path(session_id), state)
+        if config.get("official_sync"):
+            state["pending_official_title"] = candidate["title"]
+            state["last_plugin_title"] = candidate["title"]
+            state["pending_official_tries"] = 0
+        # pending 键是本轮新决策（early 只在 rename 时走到这里），纳入覆盖。
+        managed = ["last_seen_title", "last_user_msg_id", "updated_at", "policy_version",
+                   "pending_official_title", "last_plugin_title", "pending_official_tries"]
+        save_state_merged(session_id, state, managed)
         result.update(status="provisional", verification="db_metadata")
         audit(session_id, result)
         return result
@@ -851,6 +968,9 @@ def cmd_lock_unlock(args, lock: bool) -> int:
         session_id = resolve_session(con, args.session, args.cwd)
         session_row = read_session_row(con, session_id)
     state = read_json(state_path(session_id))
+    # 显式锁定/解锁都让待同步请求作废（用户接管标题语义）。
+    for key in ("pending_official_title", "pending_official_tries", "last_plugin_title"):
+        state.pop(key, None)
     if lock:
         state.update(locked=True, lock_reason="用户设置",
                      last_seen_title=session_row and session_row["title"])
