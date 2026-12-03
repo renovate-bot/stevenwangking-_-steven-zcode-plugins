@@ -21,9 +21,9 @@
 
 ## 工作原理
 
-- **触发**：插件注册两个钩子——`UserPromptSubmit` 在首条消息提交后立即生成初版标题（会话一开始就有合适名称）；`Stop` 在每轮回复结束后静默精炼与稳定。均后台运行，不往对话里添加消息。
+- **触发**：插件注册两个钩子——`UserPromptSubmit` 在首条消息提交后立即生成初版标题（最迟在首轮回复结束时显示）；`Stop` 在每轮回复结束后静默精炼与稳定。均后台运行，不往对话里添加消息。
 - **命名**：独立调用 GLM Flash 模型（默认 `glm-4.5-flash`，免费档）生成候选标题，经严格校验（emoji 类别、全角「｜」结构、长度、无私人信息）后写入。
-- **写入**：直接更新 ZCode 会话数据库的标题元数据（`title_source=generated`），与 ZCode 内置标题生成同通道。
+- **写入**：直接更新 ZCode 会话数据库的标题元数据（`title_source=generated`），并同步桌面话题列表且带保护标记，避免对话进行中被列表缓存里的旧标题冲掉。
 - **稳定机制**（继承自原版）：内容指纹去重、纯确认轮跳过、冲突标题重试、手动改名检测与锁定保护。
 - **凭据**：默认复用 ZCode 配置中已有的 bigmodel key（MCP 服务配置），也可在插件配置或环境变量 `TOPIC_TITLER_API_KEY` 中显式指定。密钥只在本机使用，绝不写入日志。
 
@@ -60,6 +60,14 @@
 | 写入标题 | Codex app-server `thread/name/set` | 更新 session 表（title/title_source/title_message_id/time_title_updated） |
 | 命名模型 | GPT-6 Luna Fast（`codex exec --ephemeral`） | GLM Flash 直连 API（凭据复用本机配置） |
 | 归档 | 闲置话题自动归档 | 未移植（ZCode 无对应归档 API） |
+
+## 开发
+
+回归测试不依赖真实数据（全部打入临时目录）：
+
+```bash
+python3 -m unittest discover topic-titler/tests -v
+```
 
 ## 许可证
 

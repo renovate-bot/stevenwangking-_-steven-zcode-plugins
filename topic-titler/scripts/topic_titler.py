@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import fcntl
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -51,6 +52,8 @@ EMOJI = ("🎬", "🧩", "🔎", "📝", "📅", "🎨", "⚙️", "💬")
 POLICY_VERSION = 2
 CONFIRMATIONS = {"好", "好的", "可以", "收到", "谢谢", "继续", "ok", "okay", "thanks", "thank you", "continue"}
 LOG_ROTATE_BYTES = 256 * 1024
+RETRYABLE_STATUS = frozenset((429, 500, 502, 503, 504))  # 命名模型瞬时故障：限流与服务端错误
+RETRY_DELAYS = (1.0, 3.0)  # 重试退避间隔（秒）
 USAGE_PATH = DATA_DIR / "logs" / "usage.json"
 
 
@@ -231,34 +234,53 @@ def conflicting_titles(con, session_id: str, candidate: str) -> list:
 def sync_task_index(session_id: str, title: str, title_source: str) -> None:
     """同步桌面端话题列表数据源（tasks-index.sqlite 的 tasks 表）。
 
-    外部直写 db.sqlite 不会触发 app 内部的 v4→task index 同步与
-    task_title_changed 事件，不同步则标题显示有分钟级时滞，且可能被
-    mirror/reconcile 对账的内存旧值覆盖。失败静默，不影响命名主流程。"""
+    宿主每次收到会话摘要更新都会用运行时内存里的标题回写 tasks 表，它与渲染层
+    只认一把保护锁：title_overridden=1 且 cli_title_source='custom'。所以这里
+    写入的标题一律带锁，否则回合进行中会被旧标题冲掉；会话库的 title_source
+    不受影响，仍记录真实来源。
+
+    写入必须无条件（不得限定 title_overridden=0 才可覆盖）：宿主没有任何清锁
+    路径，首次布锁后插件自己的后续精炼标题会永远无法到达任务索引。对用户手动
+    改名的保护在上游完成——会话库 title_source='custom' 的会话先被守卫锁定，
+    走不到这里；模型运行期间的用户改名由写入前的 fresh 复核拦截。失败静默，
+    不影响命名主流程。"""
     if not TASK_INDEX_PATH.exists():
         return
     try:
         con = sqlite3.connect(f"file:{TASK_INDEX_PATH}", uri=True, timeout=2)
         try:
             con.execute("PRAGMA busy_timeout=2000")
-            if title_source == "custom":
-                # 用户显式改名：解除旧的自动值并标记 overridden，UI 端即被尊重。
-                con.execute(
-                    "UPDATE tasks SET title = ?, cli_title = ?, cli_title_source = ?, "
-                    "cli_updated_at = ?, title_overridden = 1 WHERE task_id = ?",
-                    (title, title, title_source, int(time.time() * 1000), session_id),
-                )
-            else:
-                # 自动命名：仅在用户未手动固定标题（title_overridden=0）时覆盖。
-                con.execute(
-                    "UPDATE tasks SET title = ?, cli_title = ?, cli_title_source = ?, "
-                    "cli_updated_at = ? WHERE task_id = ? AND title_overridden = 0",
-                    (title, title, title_source, int(time.time() * 1000), session_id),
-                )
+            con.execute(
+                "UPDATE tasks SET title = ?, cli_title = ?, cli_title_source = 'custom', "
+                "cli_updated_at = ?, title_overridden = 1 WHERE task_id = ?",
+                (title, title, int(time.time() * 1000), session_id),
+            )
             con.commit()
         finally:
             con.close()
     except Exception:
         pass
+
+
+def ensure_task_index(session_id: str, title: str, title_source: str) -> None:
+    """标题未变的轮次（keep）确认任务索引行仍带保护锁，不一致时补写。"""
+    if not TASK_INDEX_PATH.exists():
+        return
+    try:
+        con = sqlite3.connect(f"file:{TASK_INDEX_PATH}?mode=ro", uri=True, timeout=2)
+        try:
+            con.execute("PRAGMA busy_timeout=2000")
+            row = con.execute(
+                "SELECT title, cli_title_source, title_overridden FROM tasks WHERE task_id = ?",
+                (session_id,),
+            ).fetchone()
+        finally:
+            con.close()
+        if row and row[0] == title and row[1] == "custom" and row[2] == 1:
+            return
+    except Exception:
+        return
+    sync_task_index(session_id, title, title_source)
 
 
 def rename_session_row(con, session_id: str, title: str, title_message_id: Optional[str],
@@ -419,6 +441,17 @@ def find_api_key(config: dict):
     return None, None
 
 
+def retry_delay(exc: BaseException, attempt: int) -> float:
+    """限流响应带 Retry-After 时遵循它（0～10 秒），否则按固定退避。"""
+    delay = RETRY_DELAYS[attempt]
+    if isinstance(exc, urllib.error.HTTPError) and exc.headers:
+        try:
+            delay = max(0.0, min(10.0, float(exc.headers.get("Retry-After"))))
+        except (TypeError, ValueError):
+            pass
+    return delay
+
+
 def call_model(config: dict, context: dict, extra: Optional[dict] = None) -> tuple:
     key, source = find_api_key(config)
     if not key:
@@ -440,8 +473,21 @@ def call_model(config: dict, context: dict, extra: Optional[dict] = None) -> tup
         headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"},
     )
     started = time.monotonic()
-    with urllib.request.urlopen(request, timeout=config["timeout_seconds"]) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
+    for attempt in range(len(RETRY_DELAYS) + 1):
+        try:
+            with urllib.request.urlopen(request, timeout=config["timeout_seconds"]) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            break
+        except urllib.error.HTTPError as exc:
+            # 限流与服务端瞬时错误退避重试；其余状态码直接上抛。
+            if exc.code not in RETRYABLE_STATUS or attempt >= len(RETRY_DELAYS):
+                raise
+            time.sleep(retry_delay(exc, attempt))
+        except (OSError, http.client.HTTPException):
+            # 网络层瞬时故障：超时、连接或 TLS 中断、响应截断。
+            if attempt >= len(RETRY_DELAYS):
+                raise
+            time.sleep(RETRY_DELAYS[attempt])
     usage = data.get("usage") or {}
     usage = {"prompt_tokens": usage.get("prompt_tokens"), "completion_tokens": usage.get("completion_tokens")}
     usage["latency_ms"] = int((time.monotonic() - started) * 1000)
@@ -475,14 +521,14 @@ def process_session(session_id: str, config: dict, apply: bool) -> dict:
         if state.get("locked"):
             return {"status": "locked", "title": session_row["title"]}
 
-        # 用户手动改名（title_source=custom 且与基线不一致）→ 锁定保护。
+        # 自定义标题（用户手动改名、自动化命名等）且不等于基线 → 锁定保护。
+        # 基线为空（首次接手）同样适用，否则会覆盖插件介入前就已存在的自定义标题。
         if (
             session_row["title_source"] == "custom"
-            and state["last_seen_title"]
             and state["last_seen_title"] != session_row["title"]
         ):
             if apply:
-                state.update(locked=True, lock_reason="检测到手动改名",
+                state.update(locked=True, lock_reason="检测到自定义标题",
                              last_seen_title=session_row["title"])
                 atomic_json(state_path(session_id), state)
             return {"status": "manual_title", "title": session_row["title"]}
@@ -565,6 +611,7 @@ def process_session(session_id: str, config: dict, apply: bool) -> dict:
             result.update(status="renamed", title=candidate["title"], verification="db_metadata")
         else:
             result["status"] = "kept"
+            ensure_task_index(session_id, session_row["title"], session_row["title_source"])
         state["last_fingerprint"] = fp
         atomic_json(state_path(session_id), state)
         audit(session_id, result)
@@ -604,6 +651,15 @@ def _spawn_worker(subcommand: str, session_id: str) -> None:
     )
 
 
+def early_tracked(session_id: str) -> bool:
+    """初版标题是否已定（已有基线或已锁定）。状态读不了按未跟踪处理，交给 worker 兜底。"""
+    try:
+        state = read_json(state_path(session_id))
+    except Exception:
+        return False
+    return bool(state.get("locked") or state.get("last_seen_title"))
+
+
 def cmd_early() -> int:
     if os.environ.get("TOPIC_TITLER_WORKER") == "1":
         return 0
@@ -612,21 +668,19 @@ def cmd_early() -> int:
         event = json.loads(raw) if raw.strip() else {}
     except Exception:
         return 0
-    # 入口诊断：区分「钩子未触发」「事件名不匹配」「payload 缺 session_id」（不含对话原文）
-    audit("early-entry", {"status": "early_received", "event_keys": sorted(event.keys()),
-                          "hook_event_name": event.get("hook_event_name"),
-                          "has_session_id": bool(event.get("session_id"))})
     if event.get("hook_event_name") != "UserPromptSubmit":
         return 0
     session_id = event.get("session_id")
     if not session_id:
-        audit("early-entry", {"status": "no_session_id"})
         return 0
     try:
         config = load_config()
         if not config["enabled"] or not config.get("early_title"):
             return 0
     except Exception:
+        return 0
+    # 初版标题只起一次；钩子内联执行，已跟踪的会话不再为每条消息派生 worker。
+    if early_tracked(session_id):
         return 0
     _spawn_worker("early-worker", session_id)
     return 0
@@ -660,7 +714,7 @@ def process_early(session_id: str, config: dict, apply: bool) -> dict:
         if session_row["title_source"] == "custom":
             return {"status": "manual_title"}
         state = read_json(state_path(session_id))
-        if state.get("locked") or state.get("last_seen_title"):
+        if early_tracked(session_id):
             return {"status": "already_tracked"}
         turns = read_history(con, session_id)
         if not turns:
@@ -802,7 +856,11 @@ def cmd_lock_unlock(args, lock: bool) -> int:
                      last_seen_title=session_row and session_row["title"])
         state.pop("last_fingerprint", None)
     else:
-        state.update(locked=False, lock_reason="")
+        # 基线刷新为当前标题：锁定后用户又改过名、或基线为空的会话，不刷新的话
+        # 守卫会在下一轮立即重新锁定，「恢复自动命名」等于没按。
+        state.update(locked=False, lock_reason="",
+                     last_seen_title=session_row and session_row["title"])
+        state.pop("last_fingerprint", None)
     atomic_json(state_path(session_id), state)
     print(json.dumps({"session": session_id, "locked": lock}, ensure_ascii=False))
     return 0
